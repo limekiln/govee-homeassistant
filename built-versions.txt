@@ -1,2 +1,3 @@
 # <upstream tag> <build time UTC> upstream=<upstream commit> release=<release commit>
 v2026.11.3 2026-12-06T17:44:30Z upstream=0d947e51f220faae0854d216068012623578ba72 release=270b660e25f1d3c28ade8f6a823c368c6c891295
+v2026.11.3 2026-12-06T17:47:58Z upstream=0d947e51f220faae0854d216068012623578ba72 release=6886e983cc5a1024e3820e07548616bebc5f3716
