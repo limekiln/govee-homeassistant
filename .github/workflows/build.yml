@@ -135,6 +135,9 @@ jobs:
           set -euo pipefail
           rm -rf out && mkdir out
           cp -r src/custom_components out/
+          # Nothing the test run left behind (bytecode caches) goes into the release
+          find out -name __pycache__ -type d -prune -exec rm -rf {} +
+          find out -name '*.pyc' -delete
           cp src/hacs.json src/LICENSE.txt out/
           cp fork/README.md out/README.md
           # Show it as the patched build in the marketplace
