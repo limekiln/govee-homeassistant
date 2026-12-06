@@ -1,0 +1,284 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "govee_water_full": {
+        "default": "mdi:cup-water"
+      },
+      "govee_pump_state": {
+        "default": "mdi:pump"
+      },
+      "govee_water_leak": {
+        "default": "mdi:water-alert"
+      },
+      "govee_occupancy": {
+        "default": "mdi:motion-sensor"
+      },
+      "device_connectivity": {
+        "default": "mdi:lan-connect"
+      },
+      "cloud_api_connectivity": {
+        "default": "mdi:cloud"
+      },
+      "mqtt_connectivity": {
+        "default": "mdi:cloud-sync"
+      },
+      "ble_connectivity": {
+        "default": "mdi:bluetooth"
+      },
+      "lan_connectivity": {
+        "default": "mdi:lan"
+      },
+      "leak_online": {
+        "default": "mdi:radio-tower"
+      },
+      "leak_hub_online": {
+        "default": "mdi:web"
+      },
+      "leak_upper_probe": {
+        "default": "mdi:water-off",
+        "state": {
+          "on": "mdi:water-alert"
+        }
+      },
+      "leak_lower_probe": {
+        "default": "mdi:water-off",
+        "state": {
+          "on": "mdi:water-alert"
+        }
+      },
+      "kettle_keep_warm": {
+        "default": "mdi:thermometer-chevron-up"
+      },
+      "reported_online": {
+        "default": "mdi:cloud-check-outline"
+      }
+    },
+    "button": {
+      "refresh_scenes": {
+        "default": "mdi:refresh"
+      },
+      "clear_water_full": {
+        "default": "mdi:water-check"
+      },
+      "clear_leak_alert": {
+        "default": "mdi:water-check"
+      }
+    },
+    "fan": {
+      "govee_fan": {
+        "default": "mdi:fan",
+        "state_attributes": {
+          "preset_mode": {
+            "default": "mdi:fan",
+            "state": {
+              "nature": "mdi:leaf",
+              "sleep": "mdi:sleep",
+              "auto": "mdi:fan-auto",
+              "custom": "mdi:format-list-bulleted-type",
+              "turbo": "mdi:car-turbocharger",
+              "low": "mdi:fan-speed-1",
+              "medium": "mdi:fan-speed-2",
+              "high": "mdi:fan-speed-3"
+            }
+          }
+        }
+      },
+      "govee_ceiling_fan": {
+        "default": "mdi:ceiling-fan-light"
+      }
+    },
+    "light": {
+      "govee_nightlight": {
+        "default": "mdi:lightbulb-night"
+      },
+      "govee_main_light_panel": {
+        "default": "mdi:ceiling-light"
+      },
+      "govee_ring_light": {
+        "default": "mdi:circle-outline"
+      }
+    },
+    "number": {
+      "govee_ripple_flow": {
+        "default": "mdi:waves-arrow-right"
+      },
+      "govee_music_sensitivity": {
+        "default": "mdi:microphone"
+      },
+      "govee_tv_sensitivity": {
+        "default": "mdi:camera-metering-center"
+      }
+    },
+    "select": {
+      "govee_scene_select": {
+        "default": "mdi:palette"
+      },
+      "govee_snapshot_select": {
+        "default": "mdi:camera-iris"
+      },
+      "govee_diy_scene_select": {
+        "default": "mdi:palette-advanced"
+      },
+      "govee_light_mode": {
+        "default": "mdi:floor-lamp-torchiere-variant",
+        "state": {
+          "bottom": "mdi:floor-lamp",
+          "ripple": "mdi:waves"
+        }
+      },
+      "govee_hdmi_source_select": {
+        "default": "mdi:hdmi-port"
+      },
+      "govee_music_mode_select": {
+        "default": "mdi:music"
+      },
+      "govee_fan_speed_select": {
+        "default": "mdi:fan"
+      },
+      "govee_purifier_mode_select": {
+        "default": "mdi:air-purifier"
+      },
+      "govee_preset_scene_select": {
+        "default": "mdi:scent"
+      },
+      "govee_nightlight_scene_select": {
+        "default": "mdi:weather-night"
+      },
+      "kettle_brew_mode": {
+        "default": "mdi:kettle-steam"
+      },
+      "govee_tv_area": {
+        "default": "mdi:monitor-screenshot"
+      }
+    },
+    "sensor": {
+      "rate_limit_remaining": {
+        "default": "mdi:speedometer"
+      },
+      "mqtt_status": {
+        "default": "mdi:cloud-sync"
+      },
+      "mqtt_last_received": {
+        "default": "mdi:cloud-sync-outline"
+      },
+      "govee_dehumidifier_mode": {
+        "default": "mdi:pump"
+      },
+      "sensor_filter_life": {
+        "default": "mdi:air-filter"
+      },
+      "all_data_last_updated": {
+        "default": "mdi:database-clock"
+      },
+      "last_command_sent": {
+        "default": "mdi:send-clock"
+      },
+      "mqtt_last_received_device": {
+        "default": "mdi:cloud-sync-outline"
+      },
+      "connection_mode": {
+        "default": "mdi:lan-pending",
+        "state": {
+          "lan": "mdi:lan",
+          "mqtt": "mdi:cloud-sync",
+          "cloud_api": "mdi:cloud",
+          "ble": "mdi:bluetooth",
+          "unavailable": "mdi:lan-pending"
+        }
+      },
+      "leak_alert_status": {
+        "default": "mdi:bell-alert"
+      },
+      "ieee_address": {
+        "default": "mdi:identifier"
+      },
+      "kettle_heating_status": {
+        "default": "mdi:kettle-steam"
+      },
+      "kettle_keep_warm_minutes": {
+        "default": "mdi:timer-outline"
+      },
+      "kettle_diy_slot": {
+        "default": "mdi:star-outline"
+      },
+      "kettle_keep_warm_remaining": {
+        "default": "mdi:timer-sand"
+      },
+      "last_measurement": {
+        "default": "mdi:clock-check-outline"
+      }
+    },
+    "switch": {
+      "govee_light_zone": {
+        "default": "mdi:lightbulb-multiple"
+      },
+      "govee_music_mode": {
+        "default": "mdi:music"
+      },
+      "govee_dreamview": {
+        "default": "mdi:movie-open"
+      },
+      "govee_heater_thermostat": {
+        "default": "mdi:thermostat-box"
+      },
+      "govee_heater_oscillation": {
+        "default": "mdi:arrow-oscillating-off",
+        "state": {
+          "on": "mdi:arrow-oscillating"
+        }
+      },
+      "govee_main_light": {
+        "default": "mdi:ceiling-light"
+      },
+      "govee_background_light": {
+        "default": "mdi:wall-sconce-flat"
+      },
+      "govee_nebula_light": {
+        "default": "mdi:shimmer"
+      },
+      "govee_ripple_light": {
+        "default": "mdi:waves"
+      },
+      "govee_side_light": {
+        "default": "mdi:wall-sconce"
+      },
+      "govee_bottom_light": {
+        "default": "mdi:floor-lamp"
+      },
+      "govee_ambient_light": {
+        "default": "mdi:lightbulb-on-outline"
+      },
+      "govee_wall_washing_light": {
+        "default": "mdi:wall-sconce-flat"
+      },
+      "govee_desk_light": {
+        "default": "mdi:desk-lamp"
+      },
+      "govee_left_light": {
+        "default": "mdi:dock-left"
+      },
+      "govee_right_light": {
+        "default": "mdi:dock-right"
+      },
+      "govee_back_light": {
+        "default": "mdi:television-ambient-light"
+      },
+      "govee_pillar_light": {
+        "default": "mdi:floor-lamp-outline"
+      },
+      "govee_base_light": {
+        "default": "mdi:lamp"
+      }
+    },
+    "water_heater": {
+      "kettle": {
+        "default": "mdi:kettle"
+      }
+    },
+    "scene": {
+      "one_click": {
+        "default": "mdi:gesture-tap-button"
+      }
+    }
+  }
+}
