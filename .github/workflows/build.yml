@@ -119,9 +119,11 @@ jobs:
         working-directory: src
         run: |
           # The fork's own tests, then upstream's whole suite, which the patches
-          # must not break (no coverage gate, that is upstream's release check).
-          python -m pytest -q -p no:cacheprovider tests/test_fork_app_scene.py
-          python -m pytest -q -p no:cacheprovider -x tests
+          # must not break. setup.cfg's addopts carry upstream's coverage gate
+          # (95 %, their release check); it fails on any partial run, so it is
+          # switched off here.
+          python -m pytest -q -p no:cacheprovider -o addopts="" tests/test_fork_app_scene.py
+          python -m pytest -q -p no:cacheprovider -o addopts="" -x tests
 
       - name: Build the release commit
         if: steps.check.outputs.skip != 'true'
