@@ -1,0 +1,198 @@
+# Builds every upstream Govee release with the patches in patches/ applied and
+# publishes it here as a GitHub release with the same tag (v2026.11.3, ...).
+# Home Assistant's marketplace installs and updates from these releases.
+#
+# Runs daily: picks the newest upstream release and builds it once. If a patch
+# no longer applies or a test fails, the run fails and GitHub sends a mail;
+# nothing is published, so Home Assistant stays on the last good release.
+#
+# Each release is an orphan commit holding only what the marketplace installs
+# (custom_components/govee, hacs.json, README, LICENSE): no upstream history
+# and no upstream workflows, which GITHUB_TOKEN could not push anyway.
+name: Build patched release
+
+on:
+  schedule:
+    # Upstream releases around 02:00-03:00 UTC.
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream tag, e.g. v2026.11.3 (empty = newest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this release already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # push the release tag, create the release, record the build
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: lasswellt/govee-homeassistant
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the fork branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fork
+
+      - name: Pick the upstream release
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$REQUESTED" ]; then
+            tag="v${REQUESTED#v}"
+          else
+            # Newest published, non-prerelease upstream release.
+            tag=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Not a release tag: '$tag'"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $tag"
+
+      - name: Skip if this release is already built
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pick.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch upstream
+        if: steps.check.outputs.skip != 'true'
+        id: src
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$TAG" "https://github.com/$UPSTREAM_REPO.git" src
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the patches
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          for patch in ../fork/patches/*.patch; do
+            echo "Applying $(basename "$patch")"
+            git apply --index "$patch"
+          done
+          git diff --cached --stat
+
+      - name: Set up Python
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: src/requirements_test.txt
+
+      - name: Install test dependencies
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        run: pip install -r requirements_test.txt bleak-retry-connector
+
+      - name: Run the tests
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          # The fork's own tests, then upstream's whole suite, which the patches
+          # must not break (no coverage gate, that is upstream's release check).
+          python -m pytest -q -p no:cacheprovider tests/test_fork_app_scene.py
+          python -m pytest -q -p no:cacheprovider -x tests
+
+      - name: Build the release commit
+        if: steps.check.outputs.skip != 'true'
+        id: commit
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          SHA: ${{ steps.src.outputs.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf out && mkdir out
+          cp -r src/custom_components out/
+          cp src/hacs.json src/LICENSE.txt out/
+          cp fork/README.md out/README.md
+          # Show it as the patched build in the marketplace
+          python3 - <<'EOF'
+          import json
+          path = "out/hacs.json"
+          data = json.load(open(path))
+          data["name"] = "Govee Cloud Integration (limekiln patches)"
+          json.dump(data, open(path, "w"), indent=4)
+          open(path, "a").write("\n")
+          EOF
+          cd out
+          git init --quiet
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit --quiet -m "govee $TAG with fork patches" -m "Upstream: https://github.com/$UPSTREAM_REPO/tree/$SHA"
+          git tag "$TAG"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        if: steps.check.outputs.skip != 'true'
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pick.outputs.tag }}
+          SHA: ${{ steps.src.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git push --quiet --force \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
+          {
+            echo "Upstream [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) with the patches of [the fork branch](https://github.com/$GITHUB_REPOSITORY/tree/fork/patches)."
+            echo
+            echo "---"
+            echo
+            gh api "repos/$UPSTREAM_REPO/releases/tags/$TAG" --jq .body || true
+          } > notes.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --latest
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG (patched)" --notes-file notes.md --latest
+          fi
+
+      # Also keeps the repository active, so GitHub does not switch off the
+      # schedule after 60 days without commits.
+      - name: Record the build
+        if: steps.check.outputs.skip != 'true'
+        working-directory: fork
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          SHA: ${{ steps.src.outputs.sha }}
+          RELEASE_SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          echo "$TAG $(date -u +%Y-%m-%dT%H:%M:%SZ) upstream=$SHA release=$RELEASE_SHA" >> built-versions.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add built-versions.txt
+          git commit --quiet -m "build: govee $TAG"
+          git pull --rebase --quiet
+          git push --quiet

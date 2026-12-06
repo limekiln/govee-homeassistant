@@ -1,0 +1,546 @@
+From eac912536e397963aaa9466d23ef1c0319544c3d Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:13:45 +0100
+Subject: [PATCH] Show scenes started outside Home Assistant in the scene
+ select and effect
+
+A light pushes its own mode report (aa 05 <mode> <code LE>) over AWS IoT,
+also when the Govee app starts a scene. Mode 0x04 is a scene; its code is
+the sceneCode of the public light-effect library, whose (sceneId,
+scenceParamId) is the Developer API catalog's {id, paramId}. Resolve it per
+SKU (library fetched once) into active_scene/param/name; any other mode
+clears the scene. Upstream reads this frame only for DreamView.
+---
+ custom_components/govee/app_scene.py   | 238 +++++++++++++++++++++++++
+ custom_components/govee/coordinator.py |  14 ++
+ tests/test_fork_app_scene.py           | 234 ++++++++++++++++++++++++
+ 3 files changed, 486 insertions(+)
+ create mode 100644 custom_components/govee/app_scene.py
+ create mode 100644 tests/test_fork_app_scene.py
+
+diff --git a/custom_components/govee/app_scene.py b/custom_components/govee/app_scene.py
+new file mode 100644
+index 0000000..5d66e60
+--- /dev/null
++++ b/custom_components/govee/app_scene.py
+@@ -0,0 +1,238 @@
++"""Scenes started outside Home Assistant (Govee app, app schedules, voice).
++
++Fork patch (limekiln/govee-homeassistant). A light that changes mode pushes
++its own ``aa 05 <mode> ..`` report over AWS IoT, also when the change came
++from the Govee app. Mode ``0x04`` is a scene, followed by its scene code
++(little-endian), the ``sceneCode`` of Govee's scene library
++(``docs/govee-protocol-reference.md`` 4.4 and 6.8). Upstream reads this frame
++only for DreamView (``update_dreamview_from_frames``), so a scene started in
++the app never reaches the scene select or the light's effect.
++
++This module turns the report into the state the scene select and the light
++entity already read: ``active_scene`` (scene id as string),
++``active_scene_param_id`` and ``active_scene_name``. The code is resolved
++through the library of the device's SKU, fetched once per SKU. The library's
++``(sceneId, scenceParamId)`` pairs are the ``{id, paramId}`` values of the
++Developer API scene catalog the select is built from. Any other mode clears
++the scene, the same way a push already ends HA's optimistic state.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable, Iterable
++import logging
++import time
++from typing import Any
++
++from homeassistant.core import HomeAssistant, callback
++
++from .api.auth import GOVEE_APP_VERSION
++from .models.state import GoveeDeviceState
++
++_LOGGER = logging.getLogger(__name__)
++
++SCENE_LIBRARY_URL = "https://app2.govee.com/appsku/v1/light-effect-libraries"
++MODE_SCENE = 0x04
++# A failed or empty library fetch is retried after this many seconds.
++LIBRARY_RETRY_SECONDS = 6 * 3600
++# Prefix of an active_scene that could not be resolved to a catalog scene.
++UNRESOLVED_PREFIX = "app:"
++
++SceneRef = tuple[int, int | None, str]
++
++
++def mode_from_frames(frames: Iterable[bytes]) -> tuple[int, int | None] | None:
++    """Return ``(mode, scene code)`` from the first valid ``aa 05`` frame.
++
++    Only a full 20-byte frame with a valid XOR checksum counts. The scene
++    code is only read for mode ``0x04`` (scene); it is ``None`` otherwise.
++    """
++    for raw in frames:
++        if len(raw) != 20 or raw[0] != 0xAA or raw[1] != 0x05:
++            continue
++        checksum = 0
++        for byte in raw[:19]:
++            checksum ^= byte
++        if checksum != raw[19]:
++            continue
++        mode = raw[2]
++        code = raw[3] | (raw[4] << 8) if mode == MODE_SCENE else None
++        return mode, code
++    return None
++
++
++def parse_scene_library(data: Any) -> dict[int, SceneRef]:
++    """Map every scene code in a light-effect-libraries answer to ``(id, paramId, name)``."""
++    codes: dict[int, SceneRef] = {}
++    if not isinstance(data, dict):
++        return codes
++    payload = data.get("data")
++    categories = payload.get("categories") if isinstance(payload, dict) else None
++    for category in categories or []:
++        if not isinstance(category, dict):
++            continue
++        for scene in category.get("scenes") or []:
++            if not isinstance(scene, dict):
++                continue
++            scene_id = scene.get("sceneId")
++            if not isinstance(scene_id, int) or isinstance(scene_id, bool):
++                continue
++            name = scene.get("sceneName") or f"Scene {scene_id}"
++            for effect in scene.get("lightEffects") or []:
++                if not isinstance(effect, dict):
++                    continue
++                code = effect.get("sceneCode")
++                param_id = effect.get("scenceParamId")
++                if isinstance(code, int) and not isinstance(code, bool) and code > 0:
++                    codes.setdefault(
++                        code,
++                        (scene_id, param_id if isinstance(param_id, int) and not isinstance(param_id, bool) else None, name),
++                    )
++            top_code = scene.get("sceneCode")
++            if isinstance(top_code, int) and not isinstance(top_code, bool) and top_code > 0:
++                codes.setdefault(top_code, (scene_id, None, name))
++    return codes
++
++
++def _set_scene(state: GoveeDeviceState, scene_id: str, param_id: int | None, name: str) -> None:
++    state.active_scene = scene_id
++    state.active_scene_param_id = param_id
++    state.active_scene_name = name
++    state.last_scene_id = scene_id
++    state.last_scene_name = name
++    state.last_scene_param_id = param_id
++
++
++def _clear_scene(state: GoveeDeviceState) -> None:
++    state.active_scene = None
++    state.active_scene_name = None
++    state.active_scene_param_id = None
++
++
++class AppSceneTracker:
++    """Follow the light's own mode report into the scene state."""
++
++    def __init__(
++        self,
++        hass: HomeAssistant,
++        *,
++        get_state: Callable[[str], GoveeDeviceState | None],
++        on_change: Callable[[], None],
++        schedule: Callable[[Any, str], Any],
++        fetch: Callable[[str], Any] | None = None,
++    ) -> None:
++        """Initialize.
++
++        Args:
++            hass: Home Assistant, for the shared HTTP session.
++            get_state: Returns the coordinator's state for a device id.
++            on_change: Called after a late library lookup changed a state.
++            schedule: Runs a coroutine in the background (coroutine, name).
++            fetch: Coroutine function returning the library JSON of a SKU
++                (tests inject one; default is the Govee app endpoint).
++        """
++        self._hass = hass
++        self._get_state = get_state
++        self._on_change = on_change
++        self._schedule = schedule
++        self._fetch = fetch or self._fetch_library
++        self._libraries: dict[str, dict[int, SceneRef]] = {}
++        self._failed_at: dict[str, float] = {}
++        self._loading: set[str] = set()
++        # Devices waiting for their SKU's library: device_id -> (sku, code)
++        self._waiting: dict[str, tuple[str, int]] = {}
++
++    @callback
++    def apply(self, device_id: str, sku: str, state: GoveeDeviceState, frames: Iterable[bytes]) -> None:
++        """Apply a push's mode report to ``state`` (no report: no change)."""
++        report = mode_from_frames(frames)
++        if report is None:
++            return
++        mode, code = report
++        sku = sku.upper()
++        if mode != MODE_SCENE or code is None:
++            self._waiting.pop(device_id, None)
++            if state.active_scene is not None:
++                _clear_scene(state)
++            return
++
++        library = self._libraries.get(sku)
++        if library is None:
++            self._waiting[device_id] = (sku, code)
++            self._mark_unresolved(state, code)
++            self._load_library(sku)
++            return
++        self._waiting.pop(device_id, None)
++        self._apply_code(state, library, code)
++
++    def _apply_code(self, state: GoveeDeviceState, library: dict[int, SceneRef], code: int) -> None:
++        ref = library.get(code)
++        if ref is None:
++            self._mark_unresolved(state, code)
++            return
++        scene_id, param_id, name = ref
++        if state.active_scene == str(scene_id) and state.active_scene_param_id in (param_id, None):
++            # Already showing this scene (e.g. HA activated it); keep HA's name.
++            if state.active_scene_param_id is None and param_id is not None:
++                state.active_scene_param_id = param_id
++            return
++        _set_scene(state, str(scene_id), param_id, name)
++
++    @staticmethod
++    def _mark_unresolved(state: GoveeDeviceState, code: int) -> None:
++        """Show a scene runs even when its code is unknown (DIY, snapshot, library not loaded yet)."""
++        state.active_scene = f"{UNRESOLVED_PREFIX}{code}"
++        state.active_scene_param_id = None
++        state.active_scene_name = f"Scene {code}"
++
++    def _load_library(self, sku: str) -> None:
++        if sku in self._loading:
++            return
++        failed_at = self._failed_at.get(sku)
++        if failed_at is not None and time.monotonic() - failed_at < LIBRARY_RETRY_SECONDS:
++            return
++        self._loading.add(sku)
++        self._schedule(self._async_load_library(sku), f"govee_app_scene_library_{sku}")
++
++    async def _async_load_library(self, sku: str) -> None:
++        try:
++            data = await self._fetch(sku)
++            library = parse_scene_library(data)
++        except Exception as err:  # noqa: BLE001 - any failure only delays detection
++            _LOGGER.debug("Scene library for %s not loaded: %s", sku, err)
++            library = {}
++        finally:
++            self._loading.discard(sku)
++        if not library:
++            self._failed_at[sku] = time.monotonic()
++            return
++        self._failed_at.pop(sku, None)
++        self._libraries[sku] = library
++        _LOGGER.debug("Scene library for %s: %d scene codes", sku, len(library))
++        changed = False
++        for device_id, (waiting_sku, code) in list(self._waiting.items()):
++            if waiting_sku != sku:
++                continue
++            self._waiting.pop(device_id, None)
++            state = self._get_state(device_id)
++            if state is None or not (state.active_scene or "").startswith(UNRESOLVED_PREFIX):
++                continue
++            before = (state.active_scene, state.active_scene_param_id, state.active_scene_name)
++            self._apply_code(state, library, code)
++            changed = changed or before != (state.active_scene, state.active_scene_param_id, state.active_scene_name)
++        if changed:
++            self._on_change()
++
++    async def _fetch_library(self, sku: str) -> Any:
++        """Fetch the public scene library of a SKU (no account needed)."""
++        from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
++
++        session = async_get_clientsession(self._hass)
++        async with session.get(
++            SCENE_LIBRARY_URL,
++            params={"sku": sku},
++            headers={"AppVersion": GOVEE_APP_VERSION},
++            timeout=30,
++        ) as response:
++            response.raise_for_status()
++            return await response.json(content_type=None)
+diff --git a/custom_components/govee/coordinator.py b/custom_components/govee/coordinator.py
+index ad3a212..7b60d12 100644
+--- a/custom_components/govee/coordinator.py
++++ b/custom_components/govee/coordinator.py
+@@ -237,6 +237,8 @@ from .models.device import (
+ )
+ from .models.device import GoveeLeakSensor, GoveeLeakSensorState
+ from .scene_cache import SceneCacheManager, scenes_refreshed_signal
++from .app_scene import AppSceneTracker
++from .models.device import DEVICE_TYPE_LIGHT as _FORK_DEVICE_TYPE_LIGHT
+ from .repairs import (
+     async_create_mqtt_issue,
+     async_create_rate_limit_issue,
+@@ -545,6 +547,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+             schedule=self._schedule_diy_probe,
+         )
+ 
++        # Fork (limekiln/govee-homeassistant): scenes started outside HA,
++        # read from the light's own ``aa 05`` mode report (app_scene.py).
++        self._app_scenes = AppSceneTracker(
++            hass,
++            get_state=lambda device_id: self._states.get(device_id),
++            on_change=lambda: self.async_set_updated_data(self._states),
++            schedule=lambda coro, name: self._config_entry.async_create_background_task(hass, coro, name),
++        )
++
+         # Observers for state changes
+ 
+         # MQTT client for real-time updates
+@@ -4239,6 +4250,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+         # replaces HA's optimistic DreamView flag (issue #213).
+         if device is not None and device.sku.upper() in DREAMVIEW_STATE_FROM_FRAMES_SKUS and device.supports_dreamview:
+             state.update_dreamview_from_frames(self._op_frames_from(state_data))
++        # Fork: a scene started in the Govee app shows in the scene select/effect.
++        if device is not None and device.device_type == _FORK_DEVICE_TYPE_LIGHT and device.supports_scenes:
++            self._app_scenes.apply(device_id, device.sku, state, self._op_frames_from(state_data))
+         if device is not None and device.supports_pump_state:
+             frames = self._op_frames_from(state_data)
+             state.update_pump_state_from_frames(frames)
+diff --git a/tests/test_fork_app_scene.py b/tests/test_fork_app_scene.py
+new file mode 100644
+index 0000000..affcec9
+--- /dev/null
++++ b/tests/test_fork_app_scene.py
+@@ -0,0 +1,234 @@
++"""Fork: scenes started in the Govee app reach the scene select and effect.
++
++The light's own ``aa 05 04 <code LE>`` mode report (AWS IoT push) carries the
++library ``sceneCode``; app_scene.py resolves it to the Developer API scene the
++select is built from. Golden frames are real H60A1 / H1A43 pushes.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from unittest.mock import AsyncMock, MagicMock
++
++from custom_components.govee.app_scene import (
++    AppSceneTracker,
++    mode_from_frames,
++    parse_scene_library,
++)
++from custom_components.govee.models import GoveeCapability, GoveeDevice, GoveeDeviceState
++from custom_components.govee.models.device import CAPABILITY_DYNAMIC_SCENE, INSTANCE_SCENE
++from custom_components.govee.select import GoveeSceneSelectEntity
++from tests.test_cov_coordinator_control import _BACKGROUND_TASKS, _POWER, _add, _coordinator
++
++DEV = "AA:BB:CC:DD:EE:FF:00:11"
++_SCENE = GoveeCapability(type=CAPABILITY_DYNAMIC_SCENE, instance=INSTANCE_SCENE, parameters={})
++
++# H60A1, scene "Party" (Festival) started in the Govee app: code 0x2b53 = 11091
++H60A1_PARTY = "aa0504532b0000000000000000000000000000d3"
++# H1A43, scene "New Years": code 0x2f1f = 12063
++H1A43_NEW_YEARS = "aa05041f2f00000000000000000000000000009b"
++# H60A1 after HA set a colour temperature: mode 0x15
++H60A1_WHITE = "aa0515010c5100000000000000000000000000e6"
++
++# Slice of the real H60A1 light-effect-libraries answer
++LIBRARY = {
++    "status": 200,
++    "data": {
++        "categories": [
++            {
++                "categoryName": "Festival",
++                "scenes": [
++                    {
++                        "sceneId": 10201,
++                        "sceneName": "Party",
++                        "sceneCode": 0,
++                        "lightEffects": [{"scenceParamId": 17071, "sceneCode": 11091}],
++                    }
++                ],
++            },
++            {
++                "categoryName": "Natural",
++                "scenes": [
++                    {
++                        "sceneId": 130,
++                        "sceneName": "Forest",
++                        "sceneCode": 10191,
++                        "lightEffects": [{"scenceParamId": 123}],
++                    },
++                    {"sceneId": True, "sceneName": "broken"},
++                    "not a scene",
++                ],
++            },
++        ]
++    },
++}
++CATALOG = [
++    {"name": "Party", "value": {"id": 10201, "paramId": 17071}},
++    {"name": "Forest", "value": {"id": 130, "paramId": 123}},
++]
++
++
++def _frame(mode: int, lo: int = 0, hi: int = 0) -> bytes:
++    body = bytes([0xAA, 0x05, mode, lo, hi]).ljust(19, b"\x00")
++    checksum = 0
++    for byte in body:
++        checksum ^= byte
++    return body + bytes([checksum])
++
++
++class TestModeFromFrames:
++    def test_golden_scene_frames(self):
++        assert mode_from_frames([bytes.fromhex(H60A1_PARTY)]) == (0x04, 11091)
++        assert mode_from_frames([bytes.fromhex(H1A43_NEW_YEARS)]) == (0x04, 12063)
++
++    def test_other_mode_has_no_code(self):
++        assert mode_from_frames([bytes.fromhex(H60A1_WHITE)]) == (0x15, None)
++
++    def test_first_valid_frame_wins(self):
++        other = bytes.fromhex("aaa50164ff483b64ff483b64ff483b64ff483b0e")
++        assert mode_from_frames([other, bytes.fromhex(H60A1_PARTY)]) == (0x04, 11091)
++
++    def test_invalid_frames_ignored(self):
++        bad = bytearray.fromhex(H60A1_PARTY)
++        bad[19] ^= 0xFF
++        assert mode_from_frames([bytes(bad), bytes.fromhex(H60A1_PARTY)[:19], b""]) is None
++
++
++class TestParseLibrary:
++    def test_codes_from_light_effects_and_scene(self):
++        codes = parse_scene_library(LIBRARY)
++        assert codes[11091] == (10201, 17071, "Party")
++        assert codes[10191] == (130, None, "Forest")
++        assert len(codes) == 2
++
++    def test_garbage(self):
++        assert parse_scene_library(None) == {}
++        assert parse_scene_library({"data": None}) == {}
++        assert parse_scene_library({"data": {"categories": ["x", {"scenes": None}]}}) == {}
++
++
++def _light(sku: str = "H60A1", caps: tuple[GoveeCapability, ...] = (_POWER, _SCENE)) -> GoveeDevice:
++    return GoveeDevice(device_id=DEV, sku=sku, name="Küche", device_type="devices.types.light", capabilities=caps)
++
++
++def _setup(fetch: AsyncMock, device: GoveeDevice | None = None):
++    coord = _coordinator()
++    coord._app_scenes._fetch = fetch
++    device = device or _light()
++    state = GoveeDeviceState.create_empty(DEV)
++    state.power_state = True
++    _add(coord, device, state)
++    return coord, device, state
++
++
++def _push(coord, frame_hex: str) -> None:
++    coord._on_mqtt_state_update(DEV, {"onOff": 1, "_op_frames": [frame_hex]})
++
++
++async def _settle() -> None:
++    await asyncio.gather(*_BACKGROUND_TASKS)
++    _BACKGROUND_TASKS.clear()
++
++
++def _select(device: GoveeDevice, state: GoveeDeviceState) -> GoveeSceneSelectEntity:
++    coordinator = MagicMock()
++    coordinator.devices = {device.device_id: device}
++    coordinator.last_update_success = True
++    coordinator.get_state = MagicMock(return_value=state)
++    return GoveeSceneSelectEntity(coordinator, device, CATALOG)
++
++
++class TestCoordinatorPush:
++    async def test_app_scene_shows_in_select(self):
++        fetch = AsyncMock(return_value=LIBRARY)
++        coord, device, state = _setup(fetch)
++        _push(coord, H60A1_PARTY)
++        # Until the library is in, the scene shows by its code
++        assert state.active_scene == "app:11091"
++        assert state.active_scene_name == "Scene 11091"
++        await _settle()
++        fetch.assert_awaited_once_with("H60A1")
++        assert state.active_scene == "10201"
++        assert state.active_scene_param_id == 17071
++        assert state.active_scene_name == "Party"
++        assert _select(device, state).current_option == "Party"
++        coord.async_set_updated_data.assert_called()
++
++    async def test_library_is_fetched_once_per_sku(self):
++        fetch = AsyncMock(return_value=LIBRARY)
++        coord, _device, state = _setup(fetch)
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        _push(coord, H60A1_WHITE)
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        assert fetch.await_count == 1
++        assert state.active_scene == "10201"
++
++    async def test_other_mode_clears_scene(self):
++        coord, device, state = _setup(AsyncMock(return_value=LIBRARY))
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        _push(coord, H60A1_WHITE)
++        assert state.active_scene is None
++        assert state.active_scene_name is None
++        assert _select(device, state).current_option == "None"
++
++    async def test_ha_activated_scene_keeps_its_name(self):
++        coord, _device, state = _setup(AsyncMock(return_value=LIBRARY))
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        state.active_scene, state.active_scene_param_id, state.active_scene_name = "10201", None, "Party (HA)"
++        _push(coord, H60A1_PARTY)
++        assert (state.active_scene, state.active_scene_param_id, state.active_scene_name) == ("10201", 17071, "Party (HA)")
++
++    async def test_unknown_code_stays_visible(self):
++        coord, _device, state = _setup(AsyncMock(return_value=LIBRARY))
++        _push(coord, _frame(0x04, 0x34, 0x12).hex())
++        await _settle()
++        assert state.active_scene == "app:4660"
++        assert state.active_scene_name == "Scene 4660"
++
++    async def test_failed_fetch_is_not_retried_at_once(self):
++        fetch = AsyncMock(side_effect=OSError("offline"))
++        coord, _device, state = _setup(fetch)
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        assert fetch.await_count == 1
++        assert state.active_scene == "app:11091"
++
++    async def test_device_without_scenes_unaffected(self):
++        fetch = AsyncMock(return_value=LIBRARY)
++        coord, _device, state = _setup(fetch, _light(caps=(_POWER,)))
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        assert state.active_scene is None
++        fetch.assert_not_awaited()
++
++    async def test_push_without_mode_frame_keeps_scene(self):
++        coord, _device, state = _setup(AsyncMock(return_value=LIBRARY))
++        _push(coord, H60A1_PARTY)
++        await _settle()
++        coord._on_mqtt_state_update(DEV, {"onOff": 1, "brightness": 50})
++        assert state.active_scene == "10201"
++
++
++class TestTrackerDirect:
++    async def test_late_library_skips_devices_that_moved_on(self):
++        states: dict[str, GoveeDeviceState] = {DEV: GoveeDeviceState.create_empty(DEV)}
++        scheduled: list = []
++        on_change = MagicMock()
++        tracker = AppSceneTracker(
++            MagicMock(),
++            get_state=states.get,
++            on_change=on_change,
++            schedule=lambda coro, name: scheduled.append(coro),
++            fetch=AsyncMock(return_value=LIBRARY),
++        )
++        tracker.apply(DEV, "h60a1", states[DEV], [bytes.fromhex(H60A1_PARTY)])
++        tracker.apply(DEV, "h60a1", states[DEV], [bytes.fromhex(H60A1_WHITE)])
++        await scheduled[0]
++        assert states[DEV].active_scene is None
++        on_change.assert_not_called()
+-- 
+2.53.0
+
