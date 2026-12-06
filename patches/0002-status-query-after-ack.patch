@@ -1,0 +1,319 @@
+From 3df30575c17f389b5200c2d21e3d4f79c8dbbe01 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 19:42:27 +0100
+Subject: [PATCH 2/2] Ask for the status after a command acknowledgement, so
+ app scenes show within seconds
+
+A scene started in the Govee app is answered at once with a short push
+({"result": 1, ...}) that has no aa 05 mode report; the scene itself only
+arrives with the next periodic status reply (up to 5 min), and automations
+can overwrite it meanwhile. After such an acknowledgement, query the device
+once (1.5 s later, retried once), at most every 10 s per device; devices whose
+answers never carry a mode report are left alone for 10 min after two tries.
+---
+ custom_components/govee/app_scene.py   |  77 +++++++++++++-
+ custom_components/govee/coordinator.py |   5 +-
+ tests/test_fork_app_scene_ack.py       | 140 +++++++++++++++++++++++++
+ 3 files changed, 218 insertions(+), 4 deletions(-)
+ create mode 100644 tests/test_fork_app_scene_ack.py
+
+diff --git a/custom_components/govee/app_scene.py b/custom_components/govee/app_scene.py
+index 5d66e60..6e7d2b7 100644
+--- a/custom_components/govee/app_scene.py
++++ b/custom_components/govee/app_scene.py
+@@ -19,7 +19,8 @@ the scene, the same way a push already ends HA's optimistic state.
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Callable, Iterable
++import asyncio
++from collections.abc import Awaitable, Callable, Iterable
+ import logging
+ import time
+ from typing import Any
+@@ -37,6 +38,21 @@ MODE_SCENE = 0x04
+ LIBRARY_RETRY_SECONDS = 6 * 3600
+ # Prefix of an active_scene that could not be resolved to a catalog scene.
+ UNRESOLVED_PREFIX = "app:"
++# A command from the Govee app is answered at once with a short acknowledgement
++# push ({"result": 1, ...}) that carries no ``aa 05`` mode report; the full
++# status (with the scene) only comes with the next status query, minutes later.
++# So after such an acknowledgement the device is asked for its status: once,
++# ACK_QUERY_DELAY seconds later (multi-part scene commands settle first), again
++# after ACK_QUERY_RETRY_DELAY if that query could not go out, and not more often
++# than every ACK_QUERY_COOLDOWN seconds per device.
++ACK_QUERY_DELAY = 1.5
++ACK_QUERY_RETRY_DELAY = 4.0
++ACK_QUERY_COOLDOWN = 10.0
++# A device whose answers carry no mode report (it can't report scenes) would be
++# queried on every acknowledgement: after ACK_QUERY_MAX_UNANSWERED queries in a
++# row without a report, stop for ACK_QUERY_BACKOFF seconds.
++ACK_QUERY_MAX_UNANSWERED = 2
++ACK_QUERY_BACKOFF = 600.0
+ 
+ SceneRef = tuple[int, int | None, str]
+ 
+@@ -120,6 +136,7 @@ class AppSceneTracker:
+         on_change: Callable[[], None],
+         schedule: Callable[[Any, str], Any],
+         fetch: Callable[[str], Any] | None = None,
++        request_status: Callable[[str], Awaitable[bool]] | None = None,
+     ) -> None:
+         """Initialize.
+ 
+@@ -130,6 +147,9 @@ class AppSceneTracker:
+             schedule: Runs a coroutine in the background (coroutine, name).
+             fetch: Coroutine function returning the library JSON of a SKU
+                 (tests inject one; default is the Govee app endpoint).
++            request_status: Coroutine function that asks a device for a status
++                push and returns whether the query went out (the coordinator's
++                ``async_request_status``); None disables the follow-up query.
+         """
+         self._hass = hass
+         self._get_state = get_state
+@@ -141,13 +161,33 @@ class AppSceneTracker:
+         self._loading: set[str] = set()
+         # Devices waiting for their SKU's library: device_id -> (sku, code)
+         self._waiting: dict[str, tuple[str, int]] = {}
++        self._request_status = request_status
++        self._last_ack_query: dict[str, float] = {}
++        self._ack_unanswered: dict[str, int] = {}
++        self._ack_blocked_until: dict[str, float] = {}
+ 
+     @callback
+-    def apply(self, device_id: str, sku: str, state: GoveeDeviceState, frames: Iterable[bytes]) -> None:
+-        """Apply a push's mode report to ``state`` (no report: no change)."""
++    def apply(
++        self,
++        device_id: str,
++        sku: str,
++        state: GoveeDeviceState,
++        frames: Iterable[bytes],
++        *,
++        ack: bool = False,
++    ) -> None:
++        """Apply a push's mode report to ``state`` (no report: no change).
++
++        ``ack``: the push is a command acknowledgement (it has a ``result``
++        key). Without a mode report it triggers a status query, so a scene
++        started in the app shows within seconds instead of minutes.
++        """
+         report = mode_from_frames(frames)
+         if report is None:
++            if ack:
++                self._query_after_ack(device_id)
+             return
++        self._ack_unanswered.pop(device_id, None)
+         mode, code = report
+         sku = sku.upper()
+         if mode != MODE_SCENE or code is None:
+@@ -165,6 +205,37 @@ class AppSceneTracker:
+         self._waiting.pop(device_id, None)
+         self._apply_code(state, library, code)
+ 
++    def _query_after_ack(self, device_id: str) -> None:
++        if self._request_status is None:
++            return
++        now = time.monotonic()
++        if now < self._ack_blocked_until.get(device_id, 0.0):
++            return
++        last = self._last_ack_query.get(device_id)
++        if last is not None and now - last < ACK_QUERY_COOLDOWN:
++            return
++        unanswered = self._ack_unanswered.get(device_id, 0)
++        if unanswered >= ACK_QUERY_MAX_UNANSWERED:
++            # The last queries brought no mode report: this device doesn't send one.
++            self._ack_blocked_until[device_id] = now + ACK_QUERY_BACKOFF
++            self._ack_unanswered.pop(device_id, None)
++            _LOGGER.debug("No mode report from %s after %d status queries, pausing them", device_id, unanswered)
++            return
++        self._ack_unanswered[device_id] = unanswered + 1
++        self._last_ack_query[device_id] = now
++        self._schedule(self._async_query_after_ack(device_id), f"govee_app_scene_status_{device_id}")
++
++    async def _async_query_after_ack(self, device_id: str) -> None:
++        assert self._request_status is not None
++        for delay in (ACK_QUERY_DELAY, ACK_QUERY_RETRY_DELAY):
++            await asyncio.sleep(delay)
++            try:
++                if await self._request_status(device_id):
++                    return
++            except Exception as err:  # noqa: BLE001 - a failed query only delays detection
++                _LOGGER.debug("Status query after acknowledgement failed for %s: %s", device_id, err)
++                return
++
+     def _apply_code(self, state: GoveeDeviceState, library: dict[int, SceneRef], code: int) -> None:
+         ref = library.get(code)
+         if ref is None:
+diff --git a/custom_components/govee/coordinator.py b/custom_components/govee/coordinator.py
+index 7b60d12..54a65c8 100644
+--- a/custom_components/govee/coordinator.py
++++ b/custom_components/govee/coordinator.py
+@@ -554,6 +554,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+             get_state=lambda device_id: self._states.get(device_id),
+             on_change=lambda: self.async_set_updated_data(self._states),
+             schedule=lambda coro, name: self._config_entry.async_create_background_task(hass, coro, name),
++            request_status=self.async_request_status,
+         )
+ 
+         # Observers for state changes
+@@ -4252,7 +4253,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+             state.update_dreamview_from_frames(self._op_frames_from(state_data))
+         # Fork: a scene started in the Govee app shows in the scene select/effect.
+         if device is not None and device.device_type == _FORK_DEVICE_TYPE_LIGHT and device.supports_scenes:
+-            self._app_scenes.apply(device_id, device.sku, state, self._op_frames_from(state_data))
++            self._app_scenes.apply(
++                device_id, device.sku, state, self._op_frames_from(state_data), ack="result" in state_data
++            )
+         if device is not None and device.supports_pump_state:
+             frames = self._op_frames_from(state_data)
+             state.update_pump_state_from_frames(frames)
+diff --git a/tests/test_fork_app_scene_ack.py b/tests/test_fork_app_scene_ack.py
+new file mode 100644
+index 0000000..1f81283
+--- /dev/null
++++ b/tests/test_fork_app_scene_ack.py
+@@ -0,0 +1,140 @@
++"""Fork: a command acknowledgement without a mode report triggers a status query.
++
++A scene started in the Govee app is answered at once with a short push
++({"result": 1, "brightness": ...}, no ``aa 05`` frame); the scene itself only
++shows in the next status reply. Real H60A1 messages: the acknowledgement had
++the keys brightness/result only, and a status query 2.6 s later returned
++``aa05044f2b..`` (scene "Christmas").
++"""
++
++from __future__ import annotations
++
++import asyncio
++from unittest.mock import AsyncMock
++
++import pytest
++
++from custom_components.govee import app_scene
++from tests.test_cov_coordinator_control import _BACKGROUND_TASKS
++from tests.test_fork_app_scene import DEV, H60A1_PARTY, H60A1_WHITE, LIBRARY, _light, _setup
++
++ACK = {"result": 1, "brightness": 75}
++
++
++@pytest.fixture(autouse=True)
++def _no_delays(monkeypatch):
++    monkeypatch.setattr(app_scene, "ACK_QUERY_DELAY", 0)
++    monkeypatch.setattr(app_scene, "ACK_QUERY_RETRY_DELAY", 0)
++
++
++async def _settle() -> None:
++    while _BACKGROUND_TASKS:
++        tasks = list(_BACKGROUND_TASKS)
++        _BACKGROUND_TASKS.clear()
++        await asyncio.gather(*tasks)
++
++
++def _coord(request_status: AsyncMock, device=None):
++    coord, device, state = _setup(AsyncMock(return_value=LIBRARY), device)
++    coord._app_scenes._request_status = request_status
++    return coord, state
++
++
++def _push(coord, data: dict) -> None:
++    coord._on_mqtt_state_update(DEV, dict(data))
++
++
++class TestAckQuery:
++    async def test_ack_without_report_queries_status(self):
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        _push(coord, ACK)
++        await _settle()
++        query.assert_awaited_once_with(DEV)
++
++    async def test_wired_to_the_coordinator(self):
++        coord, _device, _state = _setup(AsyncMock(return_value=LIBRARY))
++        assert coord._app_scenes._request_status == coord.async_request_status
++
++    async def test_status_reply_with_scene_is_applied(self):
++        query = AsyncMock(return_value=True)
++        coord, state = _coord(query)
++        _push(coord, ACK)
++        await _settle()
++        _push(coord, {"result": 1, "onOff": 1, "_op_frames": [H60A1_PARTY]})
++        await _settle()
++        assert state.active_scene_name == "Party"
++        assert query.await_count == 1
++
++    async def test_push_with_report_queries_nothing(self):
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        _push(coord, {"result": 1, "onOff": 1, "_op_frames": [H60A1_WHITE]})
++        await _settle()
++        query.assert_not_awaited()
++
++    async def test_push_without_result_queries_nothing(self):
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        _push(coord, {"onOff": 1, "brightness": 75})
++        await _settle()
++        query.assert_not_awaited()
++
++    async def test_cooldown(self):
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        _push(coord, ACK)
++        _push(coord, ACK)
++        await _settle()
++        assert query.await_count == 1
++
++    async def test_retry_once_when_not_sent(self):
++        query = AsyncMock(return_value=False)
++        coord, _state = _coord(query)
++        _push(coord, ACK)
++        await _settle()
++        assert query.await_count == 2
++
++    async def test_query_error_is_swallowed(self):
++        query = AsyncMock(side_effect=RuntimeError("mqtt down"))
++        coord, _state = _coord(query)
++        _push(coord, ACK)
++        await _settle()
++        assert query.await_count == 1
++
++    async def test_device_without_reports_is_paused(self, monkeypatch):
++        clock = [1000.0]
++        monkeypatch.setattr(app_scene.time, "monotonic", lambda: clock[0])
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        for _ in range(4):
++            _push(coord, ACK)
++            await _settle()
++            clock[0] += app_scene.ACK_QUERY_COOLDOWN + 1
++        # two unanswered queries, then paused
++        assert query.await_count == 2
++        clock[0] += app_scene.ACK_QUERY_BACKOFF
++        _push(coord, ACK)
++        await _settle()
++        assert query.await_count == 3
++
++    async def test_a_report_resets_the_count(self, monkeypatch):
++        clock = [1000.0]
++        monkeypatch.setattr(app_scene.time, "monotonic", lambda: clock[0])
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query)
++        for _ in range(4):
++            _push(coord, ACK)
++            await _settle()
++            _push(coord, {"result": 1, "_op_frames": [H60A1_WHITE]})
++            clock[0] += app_scene.ACK_QUERY_COOLDOWN + 1
++        assert query.await_count == 4
++
++    async def test_device_without_scenes_unaffected(self):
++        from tests.test_fork_app_scene import _POWER
++
++        query = AsyncMock(return_value=True)
++        coord, _state = _coord(query, _light(caps=(_POWER,)))
++        _push(coord, ACK)
++        await _settle()
++        query.assert_not_awaited()
+-- 
+2.53.0
+

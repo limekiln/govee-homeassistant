@@ -1,7 +1,7 @@
 From eac912536e397963aaa9466d23ef1c0319544c3d Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 18:13:45 +0100
-Subject: [PATCH] Show scenes started outside Home Assistant in the scene
+Subject: [PATCH 1/2] Show scenes started outside Home Assistant in the scene
  select and effect
 
 A light pushes its own mode report (aa 05 <mode> <code LE>) over AWS IoT,

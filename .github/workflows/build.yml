@@ -122,7 +122,7 @@ jobs:
           # must not break. setup.cfg's addopts carry upstream's coverage gate
           # (95 %, their release check); it fails on any partial run, so it is
           # switched off here.
-          python -m pytest -q -p no:cacheprovider -o addopts="" tests/test_fork_app_scene.py
+          python -m pytest -q -p no:cacheprovider -o addopts="" tests/test_fork_*.py
           python -m pytest -q -p no:cacheprovider -o addopts="" -x tests
 
       - name: Build the release commit

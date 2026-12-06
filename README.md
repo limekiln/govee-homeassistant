@@ -32,6 +32,17 @@ most. Each release tag is an orphan commit that holds only
   scenes. New code lives in `app_scene.py`; the coordinator gets two small
   hooks. Tests: `tests/test_fork_app_scene.py` (golden frames from an H60A1
   and an H1A43).
+- `0002-status-query-after-ack.patch`: makes 0001 fast. A command from the
+  Govee app is answered at once with a short acknowledgement push
+  (`{"result": 1, ...}`) that carries no `aa 05` mode report; the scene only
+  arrives with the next periodic status reply, up to 5 minutes later, and an
+  automation (e.g. circadian lighting) can overwrite it meanwhile. After such
+  an acknowledgement the device is asked for its status (the same MQTT status
+  query as `govee.request_status`, so no cloud API budget): 1.5 s later,
+  retried once, at most every 10 s per device. A device whose answers never
+  carry a mode report is left alone for 10 minutes after two tries. Measured
+  on an H60A1: scene visible 2.6 s after the query. Tests:
+  `tests/test_fork_app_scene_ack.py`.
 
 Patches are applied in file-name order with `git apply`. To change one, work
 on a branch based on the upstream tag and regenerate them with
