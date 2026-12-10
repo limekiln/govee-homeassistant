@@ -1,4 +1,4 @@
-From 3df30575c17f389b5200c2d21e3d4f79c8dbbe01 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 19:42:27 +0100
 Subject: [PATCH 2/2] Ask for the status after a command acknowledgement, so
@@ -146,10 +146,10 @@ index 5d66e60..6e7d2b7 100644
          ref = library.get(code)
          if ref is None:
 diff --git a/custom_components/govee/coordinator.py b/custom_components/govee/coordinator.py
-index 7b60d12..54a65c8 100644
+index 969ef72..c210f35 100644
 --- a/custom_components/govee/coordinator.py
 +++ b/custom_components/govee/coordinator.py
-@@ -554,6 +554,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+@@ -565,6 +565,7 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
              get_state=lambda device_id: self._states.get(device_id),
              on_change=lambda: self.async_set_updated_data(self._states),
              schedule=lambda coro, name: self._config_entry.async_create_background_task(hass, coro, name),
@@ -157,7 +157,7 @@ index 7b60d12..54a65c8 100644
          )
  
          # Observers for state changes
-@@ -4252,7 +4253,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+@@ -4325,7 +4326,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
              state.update_dreamview_from_frames(self._op_frames_from(state_data))
          # Fork: a scene started in the Govee app shows in the scene select/effect.
          if device is not None and device.device_type == _FORK_DEVICE_TYPE_LIGHT and device.supports_scenes:
@@ -314,6 +314,3 @@ index 0000000..1f81283
 +        _push(coord, ACK)
 +        await _settle()
 +        query.assert_not_awaited()
--- 
-2.53.0
-

@@ -1,4 +1,4 @@
-From eac912536e397963aaa9466d23ef1c0319544c3d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 18:13:45 +0100
 Subject: [PATCH 1/2] Show scenes started outside Home Assistant in the scene
@@ -263,11 +263,11 @@ index 0000000..5d66e60
 +            response.raise_for_status()
 +            return await response.json(content_type=None)
 diff --git a/custom_components/govee/coordinator.py b/custom_components/govee/coordinator.py
-index ad3a212..7b60d12 100644
+index e29d3d9..969ef72 100644
 --- a/custom_components/govee/coordinator.py
 +++ b/custom_components/govee/coordinator.py
-@@ -237,6 +237,8 @@ from .models.device import (
- )
+@@ -243,6 +243,8 @@ from .models.device import (
+ from .models.account_diy import AccountDiy
  from .models.device import GoveeLeakSensor, GoveeLeakSensorState
  from .scene_cache import SceneCacheManager, scenes_refreshed_signal
 +from .app_scene import AppSceneTracker
@@ -275,9 +275,9 @@ index ad3a212..7b60d12 100644
  from .repairs import (
      async_create_mqtt_issue,
      async_create_rate_limit_issue,
-@@ -545,6 +547,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
-             schedule=self._schedule_diy_probe,
-         )
+@@ -556,6 +558,15 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+         # How the last app-only DIY started, per device (#314, #298), for diagnostics.
+         self._app_diy_activation: dict[str, str] = {}
  
 +        # Fork (limekiln/govee-homeassistant): scenes started outside HA,
 +        # read from the light's own ``aa 05`` mode report (app_scene.py).
@@ -291,7 +291,7 @@ index ad3a212..7b60d12 100644
          # Observers for state changes
  
          # MQTT client for real-time updates
-@@ -4239,6 +4250,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
+@@ -4312,6 +4323,9 @@ class GoveeCoordinator(DataUpdateCoordinator[dict[str, GoveeDeviceState]]):
          # replaces HA's optimistic DreamView flag (issue #213).
          if device is not None and device.sku.upper() in DREAMVIEW_STATE_FROM_FRAMES_SKUS and device.supports_dreamview:
              state.update_dreamview_from_frames(self._op_frames_from(state_data))
@@ -541,6 +541,3 @@ index 0000000..affcec9
 +        await scheduled[0]
 +        assert states[DEV].active_scene is None
 +        on_change.assert_not_called()
--- 
-2.53.0
-
