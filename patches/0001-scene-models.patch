@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:42:32 +0100
+Subject: [PATCH 1/2] Follow the mode report of the H1401 and H6006
+
+Plain light is mode 13 on the H6006, so it has to end a scene too.
+---
+ custom_components/govee/const.py        |  2 +
+ custom_components/govee/models/state.py |  2 +
+ tests/test_fork_scene_models.py         | 49 +++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+)
+ create mode 100644 tests/test_fork_scene_models.py
+
+diff --git a/custom_components/govee/const.py b/custom_components/govee/const.py
+index 3dc79e6..9849b25 100644
+--- a/custom_components/govee/const.py
++++ b/custom_components/govee/const.py
+@@ -422,6 +422,8 @@ DREAMVIEW_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H66A0", "H6099", "H605C"})
+ # so the scene chosen in Home Assistant stays), and the H66A0, whose aa 05 frames
+ # already drive its DreamView state.
+ SCENE_STATE_FROM_FRAMES_SKUS: Final = frozenset({"H16B0", "H6022", "H1AB1", "H60A1", "H1A43", "H6093", "H66A0"})
++# Fork: captured on an H1401 and an H6006 (2026-12-24).
++SCENE_STATE_FROM_FRAMES_SKUS |= {"H1401", "H6006"}  # type: ignore[misc]
+ 
+ # Colour-temperature range of those zones, the fixture's whole-device
+ # colorTemperatureK range. The frame builder clamps to it.
+diff --git a/custom_components/govee/models/state.py b/custom_components/govee/models/state.py
+index 69bb40a..e577ea0 100644
+--- a/custom_components/govee/models/state.py
++++ b/custom_components/govee/models/state.py
+@@ -69,6 +69,8 @@ _PM25_FRAME_IGNORED_PREFIXES = frozenset(
+ MODE_REPORT_SCENE = 0x04
+ MODE_REPORT_DIY = 0x0A
+ MODE_REPORT_PLAIN_COLOUR = frozenset({0x02, 0x15})
++# Fork: the H6006 reports plain light as mode 13 (captured 2026-12-24).
++MODE_REPORT_PLAIN_COLOUR |= {0x0D}
+ 
+ 
+ def mode_report(frames: Iterable[bytes]) -> bytes | None:
+diff --git a/tests/test_fork_scene_models.py b/tests/test_fork_scene_models.py
+new file mode 100644
+index 0000000..a3a4b72
+--- /dev/null
++++ b/tests/test_fork_scene_models.py
+@@ -0,0 +1,49 @@
++"""Fork: the H6006 and H1401 follow their own mode report.
++
++Real pushes of 2026-12-24. The H6006 reports plain white as mode 13 (0x0d),
++which must end a scene, or Home Assistant would show it for ever.
++"""
++
++from __future__ import annotations
++
++import time
++
++import pytest
++
++from custom_components.govee.models.scene_library import LibraryScene
++from tests.test_cov_coordinator_control import _add, _coordinator
++from tests.test_scene_from_push import DEV, _frame, _light, _push
++
++H1401_SUNSET_GLOW = bytes.fromhex("aa050452100000000000000000000000000000e9")
++H6006_FOREST = bytes.fromhex("aa050464000000000000000000000000000000cf")
++
++
++def _lamp(sku: str, code: int, scene: LibraryScene):
++    coord = _coordinator()
++    state = _add(coord, _light(sku))
++    coord._scene_library._libraries[sku] = {code: scene}
++    coord._scene_library._attempted[sku] = time.monotonic()
++    coord._scene_cache._scene_cache[DEV] = (time.monotonic(), [])
++    return coord, state
++
++
++@pytest.mark.parametrize(
++    ("sku", "frame", "code", "scene"),
++    [
++        ("H1401", H1401_SUNSET_GLOW, 4178, LibraryScene(25408, 1, "Sunset Glow")),
++        ("H6006", H6006_FOREST, 100, LibraryScene(1175, 1, "Forest")),
++    ],
++)
++def test_app_scene_is_shown(sku, frame, code, scene):
++    coord, state = _lamp(sku, code, scene)
++    _push(coord, frame)
++    assert state.active_scene_name == scene.name
++
++
++@pytest.mark.parametrize("mode", [0x02, 0x0D, 0x15])
++def test_plain_light_ends_the_scene(mode):
++    coord, state = _lamp("H6006", 100, LibraryScene(1175, 1, "Forest"))
++    _push(coord, H6006_FOREST)
++    assert state.active_scene_name == "Forest"
++    _push(coord, _frame(mode))
++    assert state.active_scene is None

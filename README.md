@@ -13,36 +13,28 @@ most. Each release tag is an orphan commit that holds only
 
 ## Patches
 
-- `0001-app-scene-detection.patch`: a scene started **outside** Home Assistant
-  (Govee app, app schedules, voice assistants) shows in the scene select and as
-  the light's `effect`. Upstream keeps both at *None* in that case, so
-  automations can't tell a scene is running and overwrite it.
+Since v2026.12.2 upstream itself shows scenes started **outside** Home Assistant
+(Govee app, app schedules, voice assistants) in the scene select and the light's
+`effect` ([#337](https://github.com/lasswellt/govee-homeassistant/issues/337)),
+for the models on its list. The patches add what is missing there:
 
-  The light reports its mode itself in the AWS IoT push, as the frame
-  `aa 05 <mode> <code lo> <code hi>`: mode `04` is a scene, the code is its
-  `sceneCode` from Govee's public scene library
-  (`app2.govee.com/appsku/v1/light-effect-libraries?sku=<SKU>`, fetched once per
-  model). Its `(sceneId, scenceParamId)` is the `{id, paramId}` of the
-  Developer API catalog the select is built from. Any other mode clears the
-  scene. A code missing from the library (DIY scenes, snapshots) shows as
-  `Scene <code>` in the effect, with the select on *None*.
+- `0001-scene-models.patch`: adds the H1401 and H6006 to upstream's list. The
+  H6006 reports plain light as mode 13 (`aa 05 0d`), which upstream does not
+  count as the end of a scene, so that mode is added too. Tests:
+  `tests/test_fork_scene_models.py` (captured frames).
+- `0002-status-query-after-ack.patch`: makes the detection fast. A command from
+  the app is acknowledged at once with a push that names no scene; the scene
+  only comes with the next status reply, up to `mqtt_status_interval` (300 s)
+  later, and circadian lighting can overwrite it meanwhile. So the light is
+  asked for its status 1.5 s after an acknowledgement (an MQTT query, no cloud
+  API budget), at most every 4 s per light. Opening the lamp's page in the app
+  is acknowledged as well, so a query always follows the *last* acknowledgement.
+  Also loads the scene library at a light's first push instead of its first
+  scene. New code is in `scene_query.py`, with small hooks in the coordinator.
+  Tests: `tests/test_fork_scene_query.py`.
 
-  Upstream already reads this frame for DreamView on the H66A0/H6099
-  (`update_dreamview_from_frames`); the patch reads it for every light with
-  scenes. New code lives in `app_scene.py`; the coordinator gets two small
-  hooks. Tests: `tests/test_fork_app_scene.py` (golden frames from an H60A1
-  and an H1A43).
-- `0002-status-query-after-ack.patch`: makes 0001 fast. A command from the
-  Govee app is answered at once with a short acknowledgement push
-  (`{"result": 1, ...}`) that carries no `aa 05` mode report; the scene only
-  arrives with the next periodic status reply, up to 5 minutes later, and an
-  automation (e.g. circadian lighting) can overwrite it meanwhile. After such
-  an acknowledgement the device is asked for its status (the same MQTT status
-  query as `govee.request_status`, so no cloud API budget): 1.5 s later,
-  retried once, at most every 10 s per device. A device whose answers never
-  carry a mode report is left alone for 10 minutes after two tries. Measured
-  on an H60A1: scene visible 2.6 s after the query. Tests:
-  `tests/test_fork_app_scene_ack.py`.
+Both can go once upstream covers them. Up to v2026.12.1 the fork had its own
+scene detection (`app_scene.py`), which upstream's replaced.
 
 Patches are applied in file-name order with `git apply`. To change one, work
 on a branch based on the upstream tag and regenerate them with
